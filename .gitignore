@@ -1,0 +1,27 @@
+# --- DATOS CONFIDENCIALES Y SESIÓN ---
+config.conf
+*.session
+*.session-journal
+
+# --- BASE DE DATOS Y LOGS LOCALES ---
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# --- COMPILACIÓN DE WINDOWS (PyInstaller) ---
+build/
+dist/
+*.spec
+
+# --- ENTORNOS VIRTUALES Y CACHÉ PYTHON ---
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+env/
+
+# --- ARCHIVOS DEL SISTEMA ---
+.DS_Store
+Thumbs.db

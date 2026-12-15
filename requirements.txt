@@ -1,0 +1,6 @@
+﻿telethon
+watchdog
+pystray
+pillow
+pyinstaller
+cryptg
