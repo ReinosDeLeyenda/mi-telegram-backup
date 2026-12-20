@@ -19,7 +19,11 @@ from telethon import TelegramClient
 # --- DESVINCULAR CONSOLA AUTOMÁTICAMENTE EN WINDOWS ---
 if sys.platform == 'win32' and not getattr(sys, 'frozen', False):
     base_check = os.path.dirname(os.path.abspath(__file__))
-    if os.path.exists(os.path.join(base_check, 'userbot_session.session')) and '--detached' not in sys.argv:
+    has_session = (
+        os.path.exists(os.path.join(base_check, 'userbot_session.session')) or
+        os.path.exists(os.path.join(base_check, 'bot_session.session'))
+    )
+    if has_session and '--detached' not in sys.argv:
         import subprocess
         pythonw = sys.executable.replace('python.exe', 'pythonw.exe')
         if not os.path.exists(pythonw):
@@ -31,7 +35,7 @@ if sys.platform == 'win32' and not getattr(sys, 'frozen', False):
         )
         sys.exit(0)
 
-# --- RUTAS BASE (Compatible con PyInstaller .exe y .py/.pyw) ---
+# --- RUTAS BASE ---
 if getattr(sys, 'frozen', False):
     BASE_DIR = os.path.dirname(sys.executable)
 else:
@@ -39,11 +43,9 @@ else:
 
 CONFIG_FILE = os.path.join(BASE_DIR, 'config.conf')
 DB_FILE = os.path.join(BASE_DIR, 'backup_history.db')
-SESSION_FILE = os.path.join(BASE_DIR, 'userbot_session')
 
 # --- ANONIMIZACIÓN Y EXPANSIÓN DE RUTAS DE USUARIO ---
 def anonymize_path(path):
-    """Convierte C:\\Users\\TuNombre\\Documents en ~\\Documents"""
     if not path:
         return path
     norm_path = os.path.normpath(path)
@@ -55,13 +57,11 @@ def anonymize_path(path):
     return norm_path
 
 def resolve_path(path):
-    """Expande ~\\Documents a la ruta real del sistema para operar con ella"""
     if not path:
         return path
     return os.path.normpath(os.path.expanduser(os.path.expandvars(path)))
 
 def get_available_drives():
-    """Detecta las letras de unidad disponibles en Windows"""
     drives = []
     for letter in string.ascii_uppercase:
         drive = f"{letter}:\\"
@@ -73,9 +73,11 @@ def get_available_drives():
 config = configparser.ConfigParser()
 if not os.path.exists(CONFIG_FILE):
     config['TELEGRAM'] = {
+        'mode': 'userbot',
         'api_id': '12345678',
         'api_hash': 'tu_api_hash_aqui',
         'phone': '+34600000000',
+        'bot_token': '',
         'target_chat': 'me',
         'is_premium': 'false'
     }
@@ -91,10 +93,12 @@ def load_config_values():
     config.read(CONFIG_FILE, encoding='utf-8')
     raw_paths = [p.strip() for p in config['BACKUP'].get('watch_paths', '').split(',') if p.strip()]
     return {
+        'mode': config['TELEGRAM'].get('mode', 'userbot').strip().lower(),
         'api_id': int(config['TELEGRAM'].get('api_id', 0)),
-        'api_hash': config['TELEGRAM'].get('api_hash', ''),
-        'phone': config['TELEGRAM'].get('phone', ''),
-        'target_chat': config['TELEGRAM'].get('target_chat', 'me'),
+        'api_hash': config['TELEGRAM'].get('api_hash', '').strip(),
+        'phone': config['TELEGRAM'].get('phone', '').strip(),
+        'bot_token': config['TELEGRAM'].get('bot_token', '').strip(),
+        'target_chat': config['TELEGRAM'].get('target_chat', 'me').strip(),
         'is_premium': config.getboolean('TELEGRAM', 'is_premium', fallback=False),
         'watch_paths': [anonymize_path(p) for p in raw_paths],
         'settle_time': int(config['BACKUP'].get('settle_time', 5)),
@@ -196,7 +200,7 @@ def log_msg(text):
     if app_gui:
         app_gui.append_log(formatted)
 
-# --- LÓGICA DEL USERBOT Y COLA DE SUBIDA ---
+# --- LÓGICA DE SUBIDA ---
 async def upload_worker(client):
     while is_running:
         filepath = await upload_queue.get()
@@ -217,13 +221,20 @@ async def upload_worker(client):
                 continue
 
             target = cfg['target_chat']
-            if target != 'me':
+            if cfg['mode'] == 'bot' and target.lower() == 'me':
+                log_msg("ERROR: En modo 'bot' no puedes usar 'me'. Pon el ID del canal/grupo en Opciones.")
+                continue
+
+            if target.lower() != 'me':
                 try:
                     target = int(target)
                 except ValueError:
                     pass
 
-            chunk_size = (3950 * 1024 * 1024) if cfg['is_premium'] else (1950 * 1024 * 1024)
+            # Los bots siempre tienen límite de 2 GB; solo userbot premium llega a 4 GB
+            is_eff_premium = cfg['is_premium'] and (cfg['mode'] == 'userbot')
+            chunk_size = (3950 * 1024 * 1024) if is_eff_premium else (1950 * 1024 * 1024)
+
             filename = os.path.basename(real_path)
             ext = os.path.splitext(filename)[1].lower()
             is_media = ext in MEDIA_EXTS
@@ -232,7 +243,7 @@ async def upload_worker(client):
             anon_path = anonymize_path(real_path)
             caption_base = f"📁 `{anon_path}`"
 
-            log_msg(f"Subiendo: {anon_path} ({file_size / (1024*1024):.2f} MB)")
+            log_msg(f"Subiendo [{cfg['mode'].upper()}]: {anon_path} ({file_size / (1024*1024):.2f} MB)")
 
             start_time = time.time()
 
@@ -344,16 +355,26 @@ def restart_watchdog():
 
 def start_telethon_loop():
     asyncio.set_event_loop(loop)
-    client = TelegramClient(SESSION_FILE, cfg['api_id'], cfg['api_hash'])
+    session_name = 'bot_session' if cfg['mode'] == 'bot' else 'userbot_session'
+    session_path = os.path.join(BASE_DIR, session_name)
+    client = TelegramClient(session_path, cfg['api_id'], cfg['api_hash'])
     
     async def runner():
         try:
-            await client.start(phone=cfg['phone'])
-            log_msg("Conectado a Telegram correctamente.")
+            if cfg['mode'] == 'bot':
+                if not cfg['bot_token']:
+                    log_msg("ERROR: Modo 'bot' seleccionado pero falta el Bot Token en Opciones.")
+                    return
+                await client.start(bot_token=cfg['bot_token'])
+                log_msg("Conectado como BOT convencional correctamente.")
+            else:
+                await client.start(phone=cfg['phone'])
+                log_msg("Conectado como USERBOT correctamente.")
+
             initial_scan()
             await upload_worker(client)
         except Exception as e:
-            log_msg(f"Error crítico de conexión Telegram: {e}")
+            log_msg(f"Error crítico de conexión Telegram ({cfg['mode']}): {e}")
 
     loop.run_until_complete(runner())
 
@@ -361,7 +382,7 @@ def start_telethon_loop():
 class BackupGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("Telegram Auto-Backup")
+        self.root.title(f"Telegram Auto-Backup [{cfg['mode'].upper()}]")
         self.root.geometry("680x530")
         self.root.minsize(580, 450)
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
@@ -384,7 +405,7 @@ class BackupGUI:
         btn_frame = ttk.Frame(root, padding=(12, 5))
         btn_frame.pack(fill="x")
 
-        self.btn_options = ttk.Button(btn_frame, text="⚙ Opciones y Discos", command=self.open_options)
+        self.btn_options = ttk.Button(btn_frame, text="⚙ Opciones y Cuenta", command=self.open_options)
         self.btn_options.pack(side="left", padx=(0, 8))
 
         self.btn_rescan = ttk.Button(btn_frame, text="🔄 Forzar Re-escaneo", command=lambda: threading.Thread(target=initial_scan, daemon=True).start())
@@ -447,7 +468,7 @@ class BackupGUI:
     def refresh_paths_list(self):
         self.paths_listbox.delete(0, tk.END)
         if not cfg['watch_paths']:
-            self.paths_listbox.insert(tk.END, "  (No hay carpetas ni discos configurados. Pulsa 'Opciones y Discos' para añadir)")
+            self.paths_listbox.insert(tk.END, "  (No hay carpetas ni discos configurados. Pulsa 'Opciones y Cuenta' para añadir)")
         else:
             for p in cfg['watch_paths']:
                 real_p = resolve_path(p)
@@ -522,14 +543,14 @@ class OptionsWindow(tk.Toplevel):
         super().__init__(parent)
         self.main_gui = main_gui
         self.title("Opciones de Telegram Auto-Backup")
-        self.geometry("560x500")
+        self.geometry("560x520")
         self.resizable(False, False)
         self.grab_set()
 
         notebook = ttk.Notebook(self)
         notebook.pack(fill="both", expand=True, padx=10, pady=10)
 
-        # Pestaña 1: Carpetas, Discos y Backup
+        # Pestaña 1: Discos y Carpetas
         tab_backup = ttk.Frame(notebook, padding=10)
         notebook.add(tab_backup, text="Discos y Carpetas")
 
@@ -549,7 +570,6 @@ class OptionsWindow(tk.Toplevel):
         ttk.Button(btn_col, text="📁 + Añadir Carpeta", command=self.add_folder).pack(fill="x", pady=(0, 5))
         ttk.Button(btn_col, text="🗑 - Quitar", command=self.remove_folder).pack(fill="x")
 
-        # Ajustes adicionales de backup
         settings_grid = ttk.Frame(tab_backup)
         settings_grid.pack(fill="x", pady=10)
 
@@ -561,35 +581,57 @@ class OptionsWindow(tk.Toplevel):
         ttk.Checkbutton(settings_grid, text="Modo Store (subir multimedia original sin compresión)", variable=self.store_var).grid(row=1, column=0, columnspan=2, sticky="w", pady=4)
 
         self.premium_var = tk.BooleanVar(value=cfg['is_premium'])
-        ttk.Checkbutton(settings_grid, text="Cuenta Telegram Premium (límite 4 GB por parte en vez de 2 GB)", variable=self.premium_var).grid(row=2, column=0, columnspan=2, sticky="w", pady=4)
+        ttk.Checkbutton(settings_grid, text="Cuenta Telegram Premium (límite 4 GB en modo Userbot)", variable=self.premium_var).grid(row=2, column=0, columnspan=2, sticky="w", pady=4)
 
-        # Pestaña 2: Credenciales Telegram
+        # Pestaña 2: Cuenta Telegram (Userbot o Bot)
         tab_tg = ttk.Frame(notebook, padding=15)
         notebook.add(tab_tg, text="Cuenta Telegram")
 
-        ttk.Label(tab_tg, text="API ID:").grid(row=0, column=0, sticky="w", pady=6)
+        ttk.Label(tab_tg, text="Tipo de Cliente:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", pady=6)
+        self.mode_var = tk.StringVar(value=cfg['mode'])
+        mode_combo = ttk.Combobox(tab_tg, textvariable=self.mode_var, values=["userbot", "bot"], state="readonly", width=32)
+        mode_combo.grid(row=0, column=1, sticky="w", padx=10)
+        mode_combo.bind("<<ComboboxSelected>>", self.on_mode_change)
+
+        ttk.Label(tab_tg, text="API ID:").grid(row=1, column=0, sticky="w", pady=6)
         self.api_id_var = tk.StringVar(value=str(cfg['api_id']))
-        ttk.Entry(tab_tg, textvariable=self.api_id_var, width=35).grid(row=0, column=1, sticky="w", padx=10)
+        ttk.Entry(tab_tg, textvariable=self.api_id_var, width=35).grid(row=1, column=1, sticky="w", padx=10)
 
-        ttk.Label(tab_tg, text="API Hash:").grid(row=1, column=0, sticky="w", pady=6)
+        ttk.Label(tab_tg, text="API Hash:").grid(row=2, column=0, sticky="w", pady=6)
         self.api_hash_var = tk.StringVar(value=cfg['api_hash'])
-        ttk.Entry(tab_tg, textvariable=self.api_hash_var, width=35).grid(row=1, column=1, sticky="w", padx=10)
+        ttk.Entry(tab_tg, textvariable=self.api_hash_var, width=35).grid(row=2, column=1, sticky="w", padx=10)
 
-        ttk.Label(tab_tg, text="Teléfono (+34...):").grid(row=2, column=0, sticky="w", pady=6)
+        ttk.Label(tab_tg, text="Teléfono (Solo Userbot):").grid(row=3, column=0, sticky="w", pady=6)
         self.phone_var = tk.StringVar(value=cfg['phone'])
-        ttk.Entry(tab_tg, textvariable=self.phone_var, width=35).grid(row=2, column=1, sticky="w", padx=10)
+        self.phone_entry = ttk.Entry(tab_tg, textvariable=self.phone_var, width=35)
+        self.phone_entry.grid(row=3, column=1, sticky="w", padx=10)
 
-        ttk.Label(tab_tg, text="Chat Destino ('me' o ID):").grid(row=3, column=0, sticky="w", pady=6)
+        ttk.Label(tab_tg, text="Bot Token (Solo Bot):").grid(row=4, column=0, sticky="w", pady=6)
+        self.token_var = tk.StringVar(value=cfg['bot_token'])
+        self.token_entry = ttk.Entry(tab_tg, textvariable=self.token_var, width=35)
+        self.token_entry.grid(row=4, column=1, sticky="w", padx=10)
+
+        ttk.Label(tab_tg, text="Chat Destino ('me' o ID canal):").grid(row=5, column=0, sticky="w", pady=6)
         self.target_var = tk.StringVar(value=str(cfg['target_chat']))
-        ttk.Entry(tab_tg, textvariable=self.target_var, width=35).grid(row=3, column=1, sticky="w", padx=10)
+        ttk.Entry(tab_tg, textvariable=self.target_var, width=35).grid(row=5, column=1, sticky="w", padx=10)
 
-        ttk.Label(tab_tg, text="* Nota: Si cambias API ID, Hash o Teléfono, reinicia la aplicación.", foreground="#666666", font=("Segoe UI", 8)).grid(row=4, column=0, columnspan=2, sticky="w", pady=15)
+        ttk.Label(tab_tg, text="* En modo 'bot', añade el bot como admin al canal de destino y pon su ID (-100...).\n* Si cambias de modo o credenciales, reinicia la aplicación.", foreground="#666666", font=("Segoe UI", 8)).grid(row=6, column=0, columnspan=2, sticky="w", pady=12)
+
+        self.on_mode_change()
 
         # Botones Guardar / Cancelar
         bottom_frame = ttk.Frame(self, padding=(10, 0, 10, 10))
         bottom_frame.pack(fill="x")
         ttk.Button(bottom_frame, text="Guardar y Aplicar", command=self.save_settings).pack(side="right", padx=(5, 0))
         ttk.Button(bottom_frame, text="Cancelar", command=self.destroy).pack(side="right")
+
+    def on_mode_change(self, event=None):
+        if self.mode_var.get() == "bot":
+            self.phone_entry.config(state="disabled")
+            self.token_entry.config(state="normal")
+        else:
+            self.phone_entry.config(state="normal")
+            self.token_entry.config(state="disabled")
 
     def open_drive_picker(self):
         def _on_drive_selected(drive_path):
@@ -620,12 +662,21 @@ class OptionsWindow(tk.Toplevel):
             messagebox.showerror("Error", "API ID y Tiempo de espera deben ser números enteros.", parent=self)
             return
 
+        selected_mode = self.mode_var.get().strip().lower()
+        target_val = self.target_var.get().strip()
+
+        if selected_mode == "bot" and target_val.lower() == "me":
+            messagebox.showwarning("Destino inválido para Bot", "Un bot convencional no puede enviarse mensajes a 'me'. Introduce el ID numérico de tu canal o grupo privado (ej. -1001234567890).", parent=self)
+            return
+
         paths = [anonymize_path(p) for p in self.opt_listbox.get(0, tk.END)]
         
+        config['TELEGRAM']['mode'] = selected_mode
         config['TELEGRAM']['api_id'] = str(api_id)
         config['TELEGRAM']['api_hash'] = self.api_hash_var.get().strip()
         config['TELEGRAM']['phone'] = self.phone_var.get().strip()
-        config['TELEGRAM']['target_chat'] = self.target_var.get().strip()
+        config['TELEGRAM']['bot_token'] = self.token_var.get().strip()
+        config['TELEGRAM']['target_chat'] = target_val
         config['TELEGRAM']['is_premium'] = str(self.premium_var.get()).lower()
 
         config['BACKUP']['watch_paths'] = ', '.join(paths)
@@ -636,13 +687,14 @@ class OptionsWindow(tk.Toplevel):
             config.write(f)
 
         cfg = load_config_values()
+        self.main_gui.root.title(f"Telegram Auto-Backup [{cfg['mode'].upper()}]")
         self.main_gui.refresh_paths_list()
         restart_watchdog()
         log_msg("Configuración guardada y aplicada.")
         threading.Thread(target=initial_scan, daemon=True).start()
         self.destroy()
 
-# --- SYSTEM TRAY (BANDEJA DE WINDOWS CON RUN_DETACHED) ---
+# --- SYSTEM TRAY ---
 def create_tray_icon():
     image = Image.new('RGBA', (64, 64), color=(36, 161, 222, 255))
     draw = ImageDraw.Draw(image)
@@ -678,19 +730,14 @@ def main():
     root = tk.Tk()
     app_gui = BackupGUI(root)
 
-    # Iniciar icono en la bandeja del sistema (nativo para Tkinter en Windows)
     setup_tray()
 
-    # Iniciar cliente de Telegram
     tg_thread = threading.Thread(target=start_telethon_loop, daemon=True)
     tg_thread.start()
 
-    # Iniciar vigilante de archivos
     restart_watchdog()
 
     root.mainloop()
 
 if __name__ == '__main__':
     main()
-
-
