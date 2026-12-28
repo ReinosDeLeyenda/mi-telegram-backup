@@ -1,13 +1,40 @@
-﻿name: Build Multiplataforma (Windows, macOS, Linux)
+﻿name: Build Multiplataforma y Release Automática
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  # 1. Windows y Linux (rápidos y siempre disponibles)
+  check-version:
+    runs-on: ubuntu-latest
+    outputs:
+      is_release: ${{ steps.extract.outputs.is_release }}
+      version: ${{ steps.extract.outputs.version }}
+      tag_name: ${{ steps.extract.outputs.tag_name }}
+    steps:
+      - name: Comprobar si el commit contiene "version x.x.x"
+        id: extract
+        run: |
+          MSG="${{ github.event.head_commit.message }}"
+          echo "Mensaje del commit: $MSG"
+          if [[ "$MSG" =~ [Vv][Ee][Rr][Ss][Ii][Oo][Nn][[:space:]]+([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            VER="${BASH_REMATCH[1]}"
+            echo "is_release=true" >> $GITHUB_OUTPUT
+            echo "version=$VER" >> $GITHUB_OUTPUT
+            echo "tag_name=v$VER" >> $GITHUB_OUTPUT
+            echo "Detectada versión para Release: v$VER"
+          else
+            echo "is_release=false" >> $GITHUB_OUTPUT
+            echo "No se detectó patrón 'version x.x.x'. Solo se compilarán artifacts."
+          fi
+
+  # 1. Windows y Linux
   build-win-linux:
+    needs: check-version
     strategy:
       fail-fast: false
       matrix:
@@ -42,7 +69,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Compilar con PyInstaller
+      - name: Compilar con PyInstaller (sin ventana de consola)
         run: |
           pyinstaller --onefile --windowed --name "TelegramBackup" tg_backup.py
 
@@ -56,7 +83,7 @@ jobs:
           mv dist/TelegramBackup ${{ matrix.artifact_name }}
           chmod +x ${{ matrix.artifact_name }}
 
-      - name: Subir artefacto
+      - name: Subir ejecutable compilado a GitHub Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
@@ -64,6 +91,7 @@ jobs:
 
   # 2. macOS Intento 1: macos-latest (timeout 8 min)
   build-macos-1:
+    needs: check-version
     runs-on: macos-latest
     timeout-minutes: 8
     steps:
@@ -122,3 +150,34 @@ jobs:
         with:
           name: TelegramBackup-macOS.zip
           path: TelegramBackup-macOS.zip
+
+  # 5. Publicación de Release (se ejecuta cuando terminan los builds aunque algún macOS intermedio haya saltado)
+  release:
+    needs: [check-version, build-win-linux, build-macos-1, build-macos-2, build-macos-3]
+    if: |
+      always() &&
+      needs.check-version.outputs.is_release == 'true' &&
+      needs.build-win-linux.result == 'success' &&
+      (needs.build-macos-1.result == 'success' || needs.build-macos-2.result == 'success' || needs.build-macos-3.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar código para incluir config.dist.conf
+        uses: actions/checkout@v4
+
+      - name: Descargar todos los ejecutables compilados
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Copiar plantilla de configuración
+        run: |
+          cp config.dist.conf release_assets/config.dist.conf
+
+      - name: Publicar Release en GitHub
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check-version.outputs.tag_name }}
+          name: Telegram Auto-Backup ${{ needs.check-version.outputs.tag_name }}
+          generate_release_notes: true
+          files: release_assets/*
